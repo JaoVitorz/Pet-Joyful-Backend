@@ -79,8 +79,13 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         run: |
+          if [[ -z "${SONAR_TOKEN//[[:space:]]/}" ]]; then
+            echo "::error::SONAR_TOKEN está ausente ou vazio. Configure o secret em Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+
           docker run --rm \
-            -e SONAR_TOKEN="${SONAR_TOKEN}" \
+            -e SONAR_TOKEN \
             -v "${GITHUB_WORKSPACE}:/usr/src" \
             sonarsource/sonar-scanner-cli:latest \
             -Dsonar.projectKey=pet-joyful-backend \
