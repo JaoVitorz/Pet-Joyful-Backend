@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { env, pipeline } from '@huggingface/transformers';
 import { scenarios } from './scenarios.mjs';
+import { unanswered } from './unanswered.mjs';
 
 const out = new URL('./output/', import.meta.url);
 const read = async name => JSON.parse(await readFile(new URL(name, out), 'utf8'));
@@ -42,11 +43,14 @@ async function scorePosts(text) {
   const [vector] = (await embed(`query: ${text}`, options)).tolist();
   const terms = [...words(text)];
   const total = terms.reduce((sum, term) => sum + idf(term), 0) || 1;
-  return posts.map((post, index) => ({
+  const rows = posts.map((post, index) => ({
     post,
     words: terms.reduce((sum, term) => sum + (tokens[index].has(term) ? idf(term) : 0), 0) / total,
     semantic: vectors[index].reduce((sum, value, dimension) => sum + value * vector[dimension], 0),
   }));
+  const mean = rows.reduce((sum, row) => sum + row.semantic, 0) / rows.length;
+  const deviation = Math.sqrt(rows.reduce((sum, row) => sum + (row.semantic - mean) ** 2, 0) / rows.length) || 1;
+  return rows.map(row => ({ ...row, semanticContrast: (row.semantic - mean) / deviation }));
 }
 
 function rank(rows, scoring, limit = 3) {
@@ -64,18 +68,33 @@ function rank(rows, scoring, limit = 3) {
 
 const wordScore = row => row.words;
 const semanticScore = row => row.semantic;
-const features = row => [1, (row.semantic - 0.8) * 10, row.words];
+const features = row => [1, (row.semantic - 0.8) * 10, row.words, row.semanticContrast];
 const prediction = (row, weights) =>
   features(row).reduce((sum, value, index) => sum + value * weights[index], 0);
+
+async function retrieveCandidates(text) {
+  const rows = await scorePosts(text);
+  const byWord = rank(rows, wordScore, 12);
+  const byMeaning = rank(rows, semanticScore, 12);
+  const candidates = [...new Set([...byWord, ...byMeaning])];
+  // For a short keyword query with a complete match, keep the matched terms in the results.
+  const complete = words(text).size <= 3 ? candidates.filter(row => row.words === 1) : [];
+  return { byWord, byMeaning, candidates, filterCandidates: complete.length ? complete : candidates };
+}
+
+function relevantResults(candidates, model) {
+  const score = row => prediction(row, model.weights);
+  return rank(candidates.filter(row => score(row) >= model.minimumScore), score);
+}
 
 function train(examples) {
   const rows = examples.flatMap(example => example.candidates.map(row => ({
     input: features(row),
     relevant: Number(example.isRelevant(row)),
   })));
-  const weights = [0, 0, 0];
+  const weights = Array(rows[0].input.length).fill(0);
   for (let epoch = 0; epoch < 300; epoch++) {
-    const gradient = [0, 0, 0];
+    const gradient = Array(weights.length).fill(0);
     for (const { input, relevant } of rows) {
       const logit = input.reduce((sum, value, index) => sum + value * weights[index], 0);
       const error = 1 / (1 + Math.exp(-logit)) - relevant;
@@ -88,12 +107,45 @@ function train(examples) {
   return weights;
 }
 
+function calibrate(weights, examples) {
+  const ranked = examples.map(example => ({
+    answerable: example.topic !== null,
+    rows: rank(example.filterCandidates, row => prediction(row, weights)).map(row => ({
+      score: prediction(row, weights), relevant: example.isRelevant(row),
+    })),
+  }));
+  const thresholds = [...new Set(ranked.flatMap(example => example.rows.map(row => row.score)))];
+  thresholds.push(Math.max(...thresholds) + 1);
+  const positives = ranked.filter(example => example.answerable).length;
+  const negatives = ranked.length - positives;
+  let best = { quality: -Infinity, minimumScore: -Infinity };
+  for (const minimumScore of thresholds) {
+    let hits = 0;
+    let falseAlarms = 0;
+    let relevant = 0;
+    let shown = 0;
+    for (const example of ranked) {
+      const results = example.rows.filter(row => row.score >= minimumScore);
+      const useful = results.filter(row => row.relevant).length;
+      hits += Number(useful > 0);
+      falseAlarms += Number(!example.answerable && results.length > 0);
+      relevant += useful;
+      shown += results.length;
+    }
+    const quality = hits / positives + relevant / (shown || 1) - falseAlarms / negatives;
+    if (quality > best.quality || (quality === best.quality && minimumScore > best.minimumScore)) {
+      best = { quality, minimumScore };
+    }
+  }
+  return { weights, minimumScore: best.minimumScore };
+}
+
 if (!evaluating) {
-  const { weights } = await read('reranker.json');
+  const model = await read('reranker.json');
+  if (!Number.isFinite(model.minimumScore)) throw new Error('Execute o comando analyze para treinar e calibrar a busca.');
   async function search(text) {
-    const rows = await scorePosts(text);
-    const candidates = [...new Set([...rank(rows, wordScore, 12), ...rank(rows, semanticScore, 12)])];
-    return rank(candidates, row => prediction(row, weights)).map(row => row.post);
+    const { filterCandidates } = await retrieveCandidates(text);
+    return relevantResults(filterCandidates, model).map(row => row.post);
   }
   if (serving) {
     createServer(async (request, response) => {
@@ -115,7 +167,11 @@ if (!evaluating) {
       if (text.length < 3 || text.length > 200) return send(400, { message: 'Use de 3 a 200 caracteres.' });
       try {
         const posts = await search(text);
-        return send(200, { posts: posts.map(({ _id, titulo, descricao }) => ({ _id, titulo, descricao })) });
+        return send(200, {
+          posts: posts.map(({ _id, titulo, descricao, categoria, createdAt, autor, imagem, likes, comentarios }) => ({
+            _id, titulo, descricao, categoria, createdAt, autor, imagem, likes, comentarios,
+          })),
+        });
       } catch (error) {
         console.error(error);
         return send(500, { message: 'Não foi possível concluir a busca.' });
@@ -125,7 +181,9 @@ if (!evaluating) {
     });
   } else {
     console.log(`Busca por assunto com reordenação treinada: ${query}`);
-    for (const [index, post] of (await search(query)).entries()) {
+    const results = await search(query);
+    if (results.length === 0) console.log('Nenhuma publicação relacionada.');
+    for (const [index, post] of results.entries()) {
       console.log(`\n${index + 1}. ${post.titulo}\n   ${post.descricao}`);
     }
   }
@@ -134,17 +192,20 @@ if (!evaluating) {
   const examples = [];
   for (const scenario of scenarios) {
     for (const [fold, question] of scenario.queries.entries()) {
-      const rows = await scorePosts(question);
-      const byWord = rank(rows, wordScore, 12);
-      const byMeaning = rank(rows, semanticScore, 12);
       examples.push({
         question, fold, topic: scenario.id,
         isRelevant: row => labels[row.post._id] === scenario.id,
-        byWord, byMeaning, candidates: [...new Set([...byWord, ...byMeaning])],
+        ...await retrieveCandidates(question),
       });
     }
   }
-  const weights = [0, 1, 2].map(fold => train(examples.filter(example => example.fold !== fold)));
+  for (const [fold, questions] of unanswered.entries()) {
+    for (const question of questions) {
+      examples.push({ question, fold, topic: null, isRelevant: () => false, ...await retrieveCandidates(question) });
+    }
+  }
+  const inFold = fold => examples.filter(example => example.fold === fold);
+  const models = [0, 1, 2].map(fold => calibrate(train(inFold((fold + 1) % 3)), inFold((fold + 2) % 3)));
   const cases = examples.map(example => {
     const summarize = rows => rows.map(row => ({
       id: row.post._id, title: row.post.titulo, relevant: example.isRelevant(row),
@@ -153,16 +214,27 @@ if (!evaluating) {
       question: example.question, topic: example.topic, testFold: example.fold,
       lexical: summarize(example.byWord.slice(0, 3)),
       semantic: summarize(example.byMeaning.slice(0, 3)),
-      reranked: summarize(rank(example.candidates, row => prediction(row, weights[example.fold]))),
+      reranked: summarize(rank(example.candidates, row => prediction(row, models[example.fold].weights))),
+      filtered: summarize(relevantResults(example.filterCandidates, models[example.fold])),
     };
   });
-  const metrics = Object.fromEntries(['lexical', 'semantic', 'reranked'].map(method => {
-    const hits = cases.filter(entry => entry[method].some(row => row.relevant)).length;
+  const withAnswer = cases.filter(entry => entry.topic !== null);
+  const withoutAnswer = cases.filter(entry => entry.topic === null);
+  const metrics = Object.fromEntries(['lexical', 'semantic', 'reranked', 'filtered'].map(method => {
+    const hits = withAnswer.filter(entry => entry[method].some(row => row.relevant)).length;
     const relevant = cases.reduce((sum, entry) => sum + entry[method].filter(row => row.relevant).length, 0);
-    return [method, { hits, questions: cases.length, precisionAt3: relevant / (3 * cases.length) }];
+    const shown = cases.reduce((sum, entry) => sum + entry[method].length, 0);
+    return [method, {
+      hits, questionsWithAnswer: withAnswer.length,
+      noResultWhenUnanswered: withoutAnswer.filter(entry => entry[method].length === 0).length,
+      questionsWithoutAnswer: withoutAnswer.length,
+      precisionOfShown: relevant / (shown || 1),
+    }];
   }));
-  const report = { posts: posts.length, authors: new Set(posts.map(post => post.autor.userId)).size, metrics, cases };
+  const report = { posts: posts.length, authors: new Set(posts.map(post => post.autor.userId)).size,
+    thresholds: models.map(model => model.minimumScore), metrics, cases };
+  const model = calibrate(train([...inFold(0), ...inFold(1)]), inFold(2));
   await writeFile(new URL('metrics.json', out), JSON.stringify(report, null, 2) + '\n');
-  await writeFile(new URL('reranker.json', out), JSON.stringify({ weights: train(examples) }, null, 2) + '\n');
+  await writeFile(new URL('reranker.json', out), JSON.stringify(model, null, 2) + '\n');
   console.table(metrics);
 }

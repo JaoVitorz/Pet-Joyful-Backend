@@ -13,15 +13,15 @@ npm.cmd --prefix scripts/community-search run search -- "Meu gato entra em pâni
 
 O Faker em português brasileiro gera perfis, datas e IDs com semente fixa. A base tem 1.000 publicações de 25 usuários fictícios, entre 9 e 110 por perfil. A estrutura segue o tipo de post do front. A amostra real exportada foi usada para conferir o formato e a presença de textos curtos. Nenhum texto real é copiado pelo gerador. Os textos usam exemplos escritos por assunto, estilo por autor e retomadas de temas anteriores. O prompt em `PROMPT.md` atende à entrega do PI e pode ser usado para uma rodada posterior com um modelo generativo.
 
-O experimento compara a busca por palavras, a busca semântica com um modelo multilíngue pré-treinado e um reordenador de regressão logística treinado no projeto. O reordenador aprende com pares pergunta–post e usa a semelhança de palavras e de significado como entradas. Em três rodadas, duas formulações por tema entram no treino e a terceira fica para teste. Cada pergunta entra no teste uma vez. Todos os métodos eliminam títulos repetidos no ranking e mostram até três resultados.
+O experimento compara a busca por palavras, a busca semântica com um modelo multilíngue pré-treinado, a reordenação e a reordenação com filtro de relevância. A regressão logística aprende com pares pergunta–post. As entradas são a coincidência de termos, a semelhança de significado e quanto essa semelhança se destaca entre os posts da consulta. Os 39 exemplos incluem 24 consultas com resposta e 15 sem resposta. Em três rodadas, um conjunto treina o modelo, outro ajusta a pontuação mínima e o terceiro mede o resultado. Cada consulta entra no teste uma vez. Para gerar o modelo usado na lupa, dois conjuntos entram no treino e o terceiro ajusta o limite.
 
-O relatório conta as perguntas com pelo menos um post do mesmo tema no top 3 e a proporção de resultados do mesmo tema nas três primeiras posições. O tema atribuído na geração serve como critério de relevância. Os resultados têm validade para esse corpus e para os temas ensaiados. Uma avaliação em produção precisaria de revisão humana dos resultados com buscas reais.
+O relatório mede quantas consultas com resposta tiveram pelo menos um post do assunto, quantas consultas sem resposta voltaram vazias e a proporção de resultados exibidos considerados relevantes. O filtro pode retornar de zero a três posts. Em buscas curtas com correspondência de todos os termos relevantes, os candidatos ficam restritos aos posts que contêm esses termos. O tema atribuído na geração serve como critério de relevância. Avaliar a qualidade em produção exigiria revisão humana dos resultados com buscas reais.
 
 - `output/posts.json` contém a base local.
 - `output/profiles.json` registra as cotas e o perfil de cada autor.
 - `output/labels.json` contém os temas usados na avaliação.
 - `output/metrics.json` guarda o resultado agregado e os resultados por pergunta.
-- `output/reranker.json` contém os pesos treinados com todas as perguntas após a avaliação.
+- `output/reranker.json` contém os pesos treinados e a pontuação mínima para exibir um post.
 
 ## Demonstrar no feed
 
